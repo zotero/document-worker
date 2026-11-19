@@ -813,8 +813,7 @@ async function hasAnnotations(buf, password) {
  * @param      {boolean}  [arg4.fixTiny=false]   Whether to convert certain
  *                                               highlights to image annotation
  *                                               (see above)
- * @return     {Promise}  Promise resolves with no value once all annotations
- *                        have been processed (inline).
+ * @return     {Promise<Array>}  The processed annotations
  */
 async function processAnnotations(annotations, pdf, dataProvider, { keepText = false, fixTiny = false } = {}) {
 	let pageHeight;
@@ -830,7 +829,7 @@ async function processAnnotations(annotations, pdf, dataProvider, { keepText = f
 		annotation.pageLabel = pageLabels[pageIndex];
 
 		let offset = 0;
-		if (annotation.type === 'highlight') {
+		if (['highlight', 'underline'].includes(annotation.type)) {
 			let range = getRangeByHighlight(chars, annotation.position.rects);
 			if (range) {
 				offset = range.offset;
@@ -864,6 +863,29 @@ async function processAnnotations(annotations, pdf, dataProvider, { keepText = f
 			delete annotation.text;
 		}
 	}
+	return annotations;
+}
+
+/**
+ * Add the page label and sort index to highlight or underline annotations,
+ * keeping their text as given
+ *
+ * @param {ArrayBuffer} buf
+ * @param {Object[]} annotations - Positions as { pageIndex, rects, nextPageRects? }
+ * @param {String} [password]
+ * @param {Function} dataProvider
+ * @returns {Promise<Object[]>}
+ */
+async function createSelectionAnnotations(buf, annotations, password, dataProvider) {
+	let pdfManager = await getPdfManager(buf, password);
+	let round = rects => rects.map(rect => rect.map(n => Math.round(n * 1000) / 1000));
+	for (let annotation of annotations) {
+		annotation.position.rects = round(annotation.position.rects);
+		if (annotation.position.nextPageRects) {
+			annotation.position.nextPageRects = round(annotation.position.nextPageRects);
+		}
+	}
+	return processAnnotations(annotations, { pdfManager }, dataProvider, { keepText: true });
 }
 
 async function importCitaviAnnotations(buf, citaviAnnotations, password, dataProvider) {
@@ -961,6 +983,7 @@ export {
 	getPdfManager,
 	importCitaviAnnotations,
 	importMendeleyAnnotations,
+	createSelectionAnnotations,
 	hasAnnotations,
 	openRenderablePdfDocument,
 	renderAnnotations,
