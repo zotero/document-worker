@@ -8,6 +8,7 @@ import {
 	getStructure as pdfGetStructure,
 	importCitaviAnnotations,
 	importMendeleyAnnotations,
+	createSelectionAnnotations as createPDFAnnotations,
 	hasAnnotations,
 	renderAnnotations,
 	renderArea
@@ -16,7 +17,9 @@ import { canvasToPNGArrayBuffer } from './pdf/render-runtime.js';
 import { getEpubStructure } from './dom/epub/index';
 import { getSnapshotStructure } from './dom/snapshot/index';
 import { packStructuredDocumentText } from '../structured-document-text/src/pack/writer.js';
-import { deflateSync } from 'fflate';
+import { openStructuredDocumentTextPack } from '../structured-document-text/src/read.js';
+import { getChunks, getAnchorContent, getAnchorSegments, getAnchorPositions, getPositionRanges, getRangeSelection, CHUNKER_VERSION } from '../structured-document-text/src/chunker/index.js';
+import { deflateSync, inflateSync } from 'fflate';
 
 const EPUB_CONTENT_TYPE = 'application/epub+zip';
 const SOURCE_HASH_RE = /^[0-9a-f]{32}$/u;
@@ -102,6 +105,163 @@ async function getStructuredDocumentText(buf, options = {}) {
 	return { buf: buffer };
 }
 
+/**
+ * Cut a structured document text pack into chunks for embedding
+ *
+ * @param {ArrayBuffer} buf - The pack, as getStructuredDocumentText() produces it
+ * @param {Object} [options]
+ * @param {Object[]} [options.positions] - Reader positions to locate, such as annotations'
+ * @param {Boolean} [options.segments=false] - Give each chunk its actual structure
+ * @returns {Promise<{ chunks: Object[], positionRanges: Array[], sourceHash: string, chunkerVersion: number }>} -
+ *   Each chunk with its reader `positions`; per given position, the content
+ *   ranges it covers, or null
+ */
+async function getStructuredDocumentTextChunks(buf, { positions = [], segments = false } = {}) {
+	let structure = await materializePack(buf);
+	let chunks = getChunks(structure).map(chunk => ({
+		...chunk,
+		positions: getAnchorPositions(structure, chunk.anchor),
+		...(segments ? { segments: getAnchorSegments(structure, chunk.anchor) } : {}),
+	}));
+	return {
+		chunks,
+		positionRanges: getPositionRanges(structure, positions),
+		sourceHash: structure.metadata.source.hash,
+		chunkerVersion: CHUNKER_VERSION,
+	};
+}
+
+/**
+ * Read chunk anchors back from a structured document text pack
+ *
+ * @param {ArrayBuffer} buf - The pack, as getStructuredDocumentText() produces it
+ * @param {Array<Object|null>} anchors - Chunk anchors, as getChunks() gives them
+ * @param {Object} [options]
+ * @param {Object[]} [options.positions] - Reader positions to locate, such as annotations'
+ * @returns {Promise<{ chunks: Array<Object|null>, positionRanges: Array[] }>} -
+ *   Per anchor, { text, sections, pageLabel, segments, positions }, or null
+ *   where it no longer resolves; per given position, the content ranges it
+ *   covers, or null
+ */
+async function readStructuredDocumentTextAnchors(buf, anchors, { positions = [] } = {}) {
+	let structure = await materializePack(buf);
+	let chunks = anchors.map((anchor) => {
+		let content = anchor ? getAnchorContent(structure, anchor) : null;
+		if (!content?.text) {
+			return null;
+		}
+		return {
+			...content,
+			segments: getAnchorSegments(structure, anchor),
+			positions: getAnchorPositions(structure, anchor),
+		};
+	});
+	return { chunks, positionRanges: getPositionRanges(structure, positions) };
+}
+
+/**
+ * Locate selections given as content ranges: the text each covers and the
+ * positions the reader would store it as
+ *
+ * @param {ArrayBuffer} buf - The pack, as getStructuredDocumentText() produces it
+ * @param {Array[][]} selections - Per selection, content ranges [start, end]
+ *     of points [...ref, offset], in text order
+ * @returns {Promise<Array<Object|null>>} - Per selection, { text, sections,
+ *     pageLabel, positions }, or null where it doesn't resolve
+ */
+async function locateStructuredDocumentTextRanges(buf, selections) {
+	let structure = await materializePack(buf);
+	return selections.map(ranges => getRangeSelection(structure, ranges));
+}
+
+/**
+ * Make highlight or underline annotations in the reader's form from content
+ * ranges, one per position the reader would store. A PDF's page label and
+ * sort index come from the file; an EPUB's or snapshot's sort index is a
+ * zero offset for the reader to replace.
+ *
+ * @param {ArrayBuffer} packBuf - The pack, as getStructuredDocumentText() produces it
+ * @param {ArrayBuffer|null} fileBuf - The file, needed for a PDF
+ * @param {Object} options
+ * @param {Array[]} options.ranges - Content ranges [start, end] of points
+ *     [...ref, offset], in text order
+ * @param {String} [options.type='highlight'] - 'highlight' or 'underline'
+ * @param {String} [options.color]
+ * @param {String} [options.password]
+ * @param {Function} options.dataProvider
+ * @returns {Promise<{ text: string, annotations: Object[] } | null>} - Null
+ *     when the ranges don't resolve
+ */
+async function createAnnotations(packBuf, fileBuf, options) {
+	let { ranges, type = 'highlight', color, password, dataProvider } = options;
+	if (!['highlight', 'underline'].includes(type)) {
+		throw new Error(`Unsupported selection annotation type '${type}'`);
+	}
+	let structure = await materializePack(packBuf);
+	let selection = getRangeSelection(structure, ranges);
+	if (!selection) {
+		return null;
+	}
+	let format = structure.metadata?.processor?.type;
+	// One annotation per position, with the text it covers
+	let annotations = selection.positions.map((position) => {
+		let content = getAnchorContent(structure, anchorOf(format, position));
+		return {
+			type,
+			color,
+			text: content?.text ?? '',
+			comment: '',
+			tags: [],
+			pageLabel: content?.pageLabel ?? '',
+			position,
+		};
+	}).filter(annotation => annotation.text);
+	if (format === 'pdf') {
+		if (!fileBuf) {
+			throw new Error('The PDF file is needed to annotate it');
+		}
+		annotations = await createPDFAnnotations(fileBuf, annotations, password, dataProvider);
+	}
+	else {
+		for (let annotation of annotations) {
+			annotation.sortIndex = provisionalSortIndex(format, annotation.position);
+		}
+	}
+	return { text: selection.text, annotations };
+}
+
+// A position as an anchor, to read back the text it covers
+function anchorOf(format, position) {
+	if (format !== 'pdf') {
+		return { selectors: [position] };
+	}
+	let { pageIndex, rects, nextPageRects = [] } = position;
+	return { pageRects: [
+		...rects.map(rect => [pageIndex, ...rect]),
+		...nextPageRects.map(rect => [pageIndex + 1, ...rect]),
+	] };
+}
+
+// The reader's sort index at a zero offset: the top of the snapshot, or of
+// the EPUB spine item the CFI's second step counts to (even numbers from 2)
+function provisionalSortIndex(format, position) {
+	if (format === 'epub') {
+		let step = position.value?.match(/^epubcfi\(\/\d+\/(\d+)/)?.[1];
+		if (!step) {
+			throw new Error(`Not a CFI into the spine: ${position.value}`);
+		}
+		return String(Number(step) / 2 - 1).padStart(5, '0') + '|00000000';
+	}
+	return '0000000';
+}
+
+async function materializePack(buf) {
+	let reader = await openStructuredDocumentTextPack(new Uint8Array(buf), {
+		inflate: bytes => inflateSync(bytes),
+	});
+	return reader.materialize();
+}
+
 const pdf = {
 	writeAnnotations,
 	importAnnotations,
@@ -119,6 +279,10 @@ const pdf = {
 export {
 	pdf,
 	getStructuredDocumentText,
+	getStructuredDocumentTextChunks,
+	readStructuredDocumentTextAnchors,
+	locateStructuredDocumentTextRanges,
+	createAnnotations,
 };
 
 function errObject(err) {
@@ -328,6 +492,74 @@ if (typeof self !== 'undefined') {
 					responseID: message.id,
 					data
 				}, [data.buf]);
+			}
+			catch (e) {
+				self.postMessage({
+					responseID: message.id,
+					error: errObject(e)
+				}, []);
+			}
+		}
+		else if (message.action === 'sdt.getChunks') {
+			try {
+				let data = await getStructuredDocumentTextChunks(
+					message.data.buf,
+					{ positions: message.data.positions, segments: message.data.segments }
+				);
+				self.postMessage({
+					responseID: message.id,
+					data
+				}, []);
+			}
+			catch (e) {
+				self.postMessage({
+					responseID: message.id,
+					error: errObject(e)
+				}, []);
+			}
+		}
+		else if (message.action === 'sdt.readAnchors') {
+			try {
+				let data = await readStructuredDocumentTextAnchors(
+					message.data.buf,
+					message.data.anchors,
+					{ positions: message.data.positions }
+				);
+				self.postMessage({
+					responseID: message.id,
+					data
+				}, []);
+			}
+			catch (e) {
+				self.postMessage({
+					responseID: message.id,
+					error: errObject(e)
+				}, []);
+			}
+		}
+		else if (message.action === 'sdt.locateRanges') {
+			try {
+				let data = await locateStructuredDocumentTextRanges(message.data.buf, message.data.selections);
+				self.postMessage({
+					responseID: message.id,
+					data
+				}, []);
+			}
+			catch (e) {
+				self.postMessage({
+					responseID: message.id,
+					error: errObject(e)
+				}, []);
+			}
+		}
+		else if (message.action === 'sdt.createAnnotations') {
+			try {
+				let { packBuf, fileBuf, ...options } = message.data;
+				let data = await createAnnotations(packBuf, fileBuf, { ...options, dataProvider: fetchData });
+				self.postMessage({
+					responseID: message.id,
+					data
+				}, []);
 			}
 			catch (e) {
 				self.postMessage({
