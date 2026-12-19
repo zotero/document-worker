@@ -55,6 +55,27 @@ if (typeof ArrayBuffer.prototype.transferToFixedLength !== 'function') {
 	});
 }
 
+// Chromium 132
+if (typeof Response !== 'undefined' && typeof Response.prototype.bytes !== 'function') {
+	Object.defineProperty(Response.prototype, 'bytes', {
+		async value() {
+			return new Uint8Array(await this.arrayBuffer());
+		},
+		configurable: true,
+		writable: true
+	});
+}
+
+if (typeof Blob !== 'undefined' && typeof Blob.prototype.bytes !== 'function') {
+	Object.defineProperty(Blob.prototype, 'bytes', {
+		async value() {
+			return new Uint8Array(await this.arrayBuffer());
+		},
+		configurable: true,
+		writable: true
+	});
+}
+
 if (typeof URL.parse !== 'function') {
 	URL.parse = function (url, base) {
 		try {
