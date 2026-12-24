@@ -6,6 +6,7 @@ import {
 	READING_ORDER_Y_BACKTRACK_TO_PREV_INDEX,
 	buildInferenceErrorFallbackBlocks,
 	buildParagraphFallbackBlocks,
+	detectPreformattedBlocks,
 	prepareBlockSegPageInput,
 } from '../../src/pdf/structure/model/block-seg/input.js';
 import { inference } from '../../src/pdf/structure/model/block-seg/inference.js';
@@ -117,6 +118,56 @@ function createLateSeparatorObjectPageData() {
 		objects,
 	};
 }
+
+describe('preformatted block detection', () => {
+	function listingLines(labelRect) {
+		const page = createDenseTextPageData(7);
+		// Two monospace runs separated by a proportional label.
+		for (const [i, char] of page.chars.entries()) {
+			char.monospace = i !== 3;
+		}
+		if (labelRect) page.chars[3].rect = labelRect;
+		return prepareBlockSegPageInput(page).textLines;
+	}
+
+	for (const type of ['image', 'table']) {
+		it(`keeps a code panel in its ${type} and detects the following listing`, () => {
+			const graphic = {
+				type, flowClass: 'auxiliary', bbox: [0, 0, 30, 4],
+				startOffset: 0, endOffset: 3, lines: [0, 1, 2, 3],
+			};
+			const body = {
+				type: 'body', bbox: [10, 4, 20, 7],
+				startOffset: 4, endOffset: 6, lines: [4, 5, 6],
+			};
+			const lines = listingLines([0, 1, 8, 2]);
+			const blocks = detectPreformattedBlocks([graphic, body], lines);
+
+			assert.deepEqual(blocks.map(block => block.type), [type, 'preformatted']);
+			assert.deepEqual(blocks[0], graphic);
+			assert.deepEqual(blocks[1].lines, [4, 5, 6]);
+		});
+	}
+
+	it('preserves a separate listing when the label is on another row', () => {
+		const table = {
+			type: 'table', flowClass: 'auxiliary', bbox: [0, 0, 30, 7],
+			startOffset: 3, endOffset: 6, lines: [3, 4, 5, 6],
+		};
+		const blocks = detectPreformattedBlocks([table], listingLines([0, 3, 8, 4]));
+		assert.deepEqual(blocks.map(block => block.type), ['table', 'preformatted']);
+		assert.deepEqual(blocks[1].lines, [4, 5, 6]);
+	});
+
+	it('still promotes a standalone listing classified as a table', () => {
+		const table = {
+			type: 'table', flowClass: 'auxiliary', bbox: [0, 0, 30, 3],
+			startOffset: 0, endOffset: 2, lines: [0, 1, 2],
+		};
+		const blocks = detectPreformattedBlocks([table], listingLines().slice(0, 3));
+		assert.deepEqual(blocks.map(block => block.type), ['preformatted']);
+	});
+});
 
 describe('block segmentation input preparation', () => {
 	it('preserves common Form XObject provenance on text lines', () => {

@@ -902,15 +902,30 @@ function validateWithGrid(candidate, lines) {
 	};
 }
 
+// The reader displays the whole graphic as a crop. Pulling out a code
+// panel next to another panel would show the same text twice.
+function isGraphicPanel(block, region, lines) {
+	if (block.type !== 'image' && block.type !== 'table') return false;
+	if (region.startOffset < block.startOffset || region.endOffset > block.endOffset) return false;
+
+	const [left, bottom, right, top] = region.bbox;
+	return block.lines.some(id => {
+		const rect = lines[id]?.rect;
+		return rect && rect[1] < top && rect[3] > bottom
+			&& (rect[2] <= left || rect[0] >= right);
+	});
+}
+
 // Phase 3: Overlay validated regions onto ML blocks
-function overlayRegions(blocks, regions) {
+function overlayRegions(blocks, regions, lines) {
 	let result = [];
 	let ri = 0;
 
 	for (let block of blocks) {
 		while (ri < regions.length && regions[ri].endOffset < block.startOffset) ri++;
 
-		if (ri >= regions.length || regions[ri].startOffset > block.endOffset) {
+		if (ri >= regions.length || regions[ri].startOffset > block.endOffset
+				|| isGraphicPanel(block, regions[ri], lines)) {
 			result.push(block);
 			continue;
 		}
@@ -944,7 +959,7 @@ export function detectPreformattedBlocks(blocks, lines) {
 	let candidates = findMonospaceRegions(lines);
 	let regions = candidates.map(c => validateWithGrid(c, lines)).filter(Boolean);
 	if (!regions.length) return blocks;
-	return overlayRegions(blocks, regions);
+	return overlayRegions(blocks, regions, lines);
 }
 
 const MAX_FALLBACK_BLOCKS_PER_PAGE = 200;
